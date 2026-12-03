@@ -39,6 +39,7 @@ pub trait Translator {
     fn build_glossary(&self, sample: &[String]) -> Result<String>;
 }
 
+pub mod local;
 pub mod openai;
 
 /// Process a video file or existing SRT by extracting or reading English
@@ -49,7 +50,7 @@ pub mod openai;
 /// always holds a contiguous translated prefix and resuming keeps working.
 pub fn process_file(
     input: &Path,
-    translator: &(impl Translator + Sync),
+    translator: &(dyn Translator + Sync),
     batch_size: usize,
     jobs: usize,
 ) -> Result<PathBuf> {

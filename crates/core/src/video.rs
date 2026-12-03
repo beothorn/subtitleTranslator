@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::trace;
 
+/// Error message used when a video has no English subtitle track.
+/// The folder scan matches it to remember such videos.
+pub const NO_ENGLISH_SUBTITLES: &str = "no english subtitles found";
+
 /// Represents a subtitle stream returned by ffprobe.
 /// This type holds optional language and title tags.
 #[derive(Debug, Deserialize)]
@@ -122,7 +126,7 @@ fn pick_subtitle_index(path: &Path) -> Result<usize> {
     if let Some(idx) = best_english_stream(&data.streams) {
         Ok(idx)
     } else {
-        Err(anyhow!("no english subtitles found"))
+        Err(anyhow!(NO_ENGLISH_SUBTITLES))
     }
 }
 
