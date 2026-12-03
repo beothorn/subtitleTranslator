@@ -1,7 +1,5 @@
 # subtitleTranslator
 
-This is an experiment on automated coding without knowledge, don't use it.
-
 ## Install Rust and dependencies
 
 1. Install Rust via [rustup](https://rustup.rs/).
