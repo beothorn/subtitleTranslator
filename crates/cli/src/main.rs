@@ -3,7 +3,9 @@
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
-use subtra_core::translate::{openai::OpenAiTranslator, process_file, DEFAULT_BATCH_SIZE};
+use subtra_core::translate::{
+    openai::OpenAiTranslator, process_file, DEFAULT_BATCH_SIZE, DEFAULT_JOBS,
+};
 use subtra_core::video::extract_english_subtitles;
 use tracing_subscriber::EnvFilter;
 
@@ -21,6 +23,18 @@ struct Cli {
     /// Number of subtitle lines to translate per batch.
     #[arg(long, default_value_t = DEFAULT_BATCH_SIZE)]
     batch_size: usize,
+
+    /// Number of batches translated in parallel.
+    #[arg(long, default_value_t = DEFAULT_JOBS)]
+    jobs: usize,
+
+    /// OpenAI API key. Falls back to the OPENAI_API_KEY environment variable.
+    #[arg(long)]
+    api_key: Option<String>,
+
+    /// OpenAI model name. Falls back to OPENAI_MODEL, then to gpt-5-nano.
+    #[arg(long)]
+    model: Option<String>,
 
     /// Path to the video or SRT file we want to process.
     input: PathBuf,
@@ -45,8 +59,8 @@ fn main() -> Result<()> {
     if cli.onlyextract {
         extract_english_subtitles(&cli.input)?;
     } else {
-        let translator = OpenAiTranslator::new()?;
-        process_file(&cli.input, &translator, cli.batch_size)?;
+        let translator = OpenAiTranslator::new(cli.api_key, cli.model)?;
+        process_file(&cli.input, &translator, cli.batch_size, cli.jobs)?;
     }
     Ok(())
 }

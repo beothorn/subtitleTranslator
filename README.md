@@ -28,6 +28,16 @@ export OPENAI_API_KEY=...  # your OpenAI key
 subtra /path/to/video.mkv
 ```
 
+The model defaults to the cheap `gpt-5-nano`. Pick another one with `--model` (or `OPENAI_MODEL`),
+and pass the key with `--api-key` (or `OPENAI_API_KEY`). Arguments win over environment variables:
+
+```bash
+subtra --model gpt-5-mini --api-key sk-... /path/to/video.mkv
+```
+
+Note that a key given as an argument is visible in your shell history and in `ps`;
+prefer the environment variable on shared machines.
+
 This creates `/path/to/video.srt` with Portuguese subtitles.
 Translate an existing SRT file:
 
@@ -41,6 +51,15 @@ time remaining in minutes and seconds, and the tool saves a partial translation 
 `/path/to/video_partial_translation_pt_br`. If interrupted, re-running the same
 command resumes from where it left off. The translator automatically retries
 OpenAI requests if they time out.
+
+Batches are translated in parallel (4 at a time by default, change with `--jobs`;
+use `--jobs 1` for sequential). Each batch gets the 4 previous English lines as context,
+so output is the same regardless of `--jobs`. Higher values are faster but may hit
+OpenAI rate limits.
+
+```bash
+subtra --jobs 8 video.mkv
+```
 
 Extract only the English subtitles from a video file:
 

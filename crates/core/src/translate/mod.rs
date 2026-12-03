@@ -6,12 +6,15 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tracing::{debug, info, trace};
 
 /// Default number of subtitle lines translated per batch.
 pub const DEFAULT_BATCH_SIZE: usize = 50;
 
-/// Translates a batch of lines with optional context (e.g., previous lines).
+/// Default number of batches sent to the translator at the same time.
+pub const DEFAULT_JOBS: usize = 4;
+
 /// Represents a single line paired with its SRT index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedLine {
@@ -41,12 +44,19 @@ pub mod openai;
 /// Process a video file or existing SRT by extracting or reading English
 /// subtitles and translating them.
 /// This function should output the translated SRT alongside the input file.
+/// Batches are translated in waves of `jobs` batches running in parallel threads.
+/// A wave is only saved once all of its batches are done, so the partial file
+/// always holds a contiguous translated prefix and resuming keeps working.
 pub fn process_file(
     input: &Path,
-    translator: &impl Translator,
+    translator: &(impl Translator + Sync),
     batch_size: usize,
+    jobs: usize,
 ) -> Result<PathBuf> {
-    trace!("process_file input={}", input.display());
+    trace!("process_file input={} jobs={}", input.display(), jobs);
+    // Guard against 0 which would make the loop below never advance.
+    let jobs = jobs.max(1);
+    let batch_size = batch_size.max(1);
     // Detect whether the input is already an SRT file so we skip extraction.
     let is_srt = input
         .extension()
@@ -87,52 +97,67 @@ pub fn process_file(
         "{}_partial_translation_pt_br",
         input.file_stem().unwrap_or_default().to_string_lossy()
     ));
-    let (mut blocks, mut idx, mut history) = load_partial(&english_blocks, &partial_path)?;
+    let (mut blocks, mut idx) = load_partial(&english_blocks, &partial_path)?;
     let total = blocks.len();
     if idx > 0 {
         let done = idx * 100 / total;
         info!("resuming at {done}%");
     }
 
+    let summary = &summary;
     let mut last_ms: Option<u128> = None;
-    while idx < blocks.len() {
-        let end = (idx + batch_size).min(blocks.len());
-        let progress = end * 100 / total;
-        info!(
-            "translating lines {}-{} of {} ({}%)",
-            idx + 1,
-            end,
-            total,
-            progress
-        );
-        let chunk = &mut blocks[idx..end];
-        let english: Vec<IndexedLine> = english_blocks[idx..end]
-            .iter()
-            .map(|b| IndexedLine {
-                index: b.index,
-                text: b.text.join("\n"),
-            })
+    while idx < total {
+        // Each range is one batch; the wave runs them all at the same time.
+        let ranges: Vec<(usize, usize)> = (0..jobs)
+            .map(|job| idx + job * batch_size)
+            .filter(|start| *start < total)
+            .map(|start| (start, (start + batch_size).min(total)))
             .collect();
-        let start = std::time::Instant::now();
-        let translated = translator.translate_batch(&summary, &history, &english, "pt-BR")?;
-        let elapsed = start.elapsed().as_millis();
-        info!("translated lines {}-{} in {} ms", idx + 1, end, elapsed);
-        let mut map: HashMap<u32, String> =
-            translated.into_iter().map(|l| (l.index, l.text)).collect();
-        for block in chunk.iter_mut() {
-            if let Some(text) = map.remove(&block.index) {
-                block.text = text.lines().map(|s| s.to_string()).collect();
+        let wave_end = ranges.last().map(|r| r.1).unwrap_or(total);
+        info!(
+            "translating lines {}-{} of {} in {} parallel batches",
+            idx + 1,
+            wave_end,
+            total,
+            ranges.len()
+        );
+        let start_time = Instant::now();
+        let results: Vec<Result<Vec<IndexedLine>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(start, end)| {
+                    let (history, english) = batch_input(&english_blocks, start, end);
+                    scope.spawn(move || {
+                        translator.translate_batch(summary, &history, &english, "pt-BR")
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("translation thread panicked"))
+                .collect()
+        });
+        let elapsed = start_time.elapsed().as_millis();
+        info!(
+            "translated lines {}-{} in {} ms",
+            idx + 1,
+            wave_end,
+            elapsed
+        );
+        for (&(start, end), result) in ranges.iter().zip(results) {
+            let mut map: HashMap<u32, String> =
+                result?.into_iter().map(|l| (l.index, l.text)).collect();
+            for block in blocks[start..end].iter_mut() {
+                if let Some(text) = map.remove(&block.index) {
+                    block.text = text.lines().map(|s| s.to_string()).collect();
+                }
             }
         }
-        history.extend(english.into_iter().map(|l| l.text));
-        if history.len() > 4 {
-            history = history[history.len() - 4..].to_vec();
-        }
-        idx = end;
+        idx = wave_end;
         save_partial(&blocks, &partial_path)?;
         if let Some(prev) = last_ms {
-            let remaining = blocks.len() - idx;
-            let estimate = estimate_remaining(prev, elapsed, remaining, batch_size);
+            let remaining = total - idx;
+            let estimate = estimate_remaining(prev, elapsed, remaining, batch_size * jobs);
             info!("ETA: {}", format_eta(estimate));
         }
         last_ms = Some(elapsed);
@@ -163,15 +188,36 @@ pub fn process_file(
     Ok(out_path)
 }
 
+/// Build the input of one batch: the (up to) 4 English lines before it as
+/// context, and the batch lines themselves paired with their SRT index.
+/// Context comes from the original English lines, not from translations, which
+/// is why batches do not need to wait for each other.
+fn batch_input(
+    english_blocks: &[srt::SrtBlock],
+    start: usize,
+    end: usize,
+) -> (Vec<String>, Vec<IndexedLine>) {
+    trace!("batch_input start={} end={}", start, end);
+    let history = english_blocks[start.saturating_sub(4)..start]
+        .iter()
+        .map(|b| b.text.join("\n"))
+        .collect();
+    let lines = english_blocks[start..end]
+        .iter()
+        .map(|b| IndexedLine {
+            index: b.index,
+            text: b.text.join("\n"),
+        })
+        .collect();
+    (history, lines)
+}
+
 /// Load an existing partial translation if available.
-/// This function should read a JSON file of blocks and compute the resume index and history.
-fn load_partial(
-    original: &[srt::SrtBlock],
-    path: &Path,
-) -> Result<(Vec<srt::SrtBlock>, usize, Vec<String>)> {
+/// This function should read a JSON file of blocks and compute the resume index.
+fn load_partial(original: &[srt::SrtBlock], path: &Path) -> Result<(Vec<srt::SrtBlock>, usize)> {
     trace!("load_partial path={}", path.display());
     if !path.exists() {
-        return Ok((original.to_vec(), 0, Vec::new()));
+        return Ok((original.to_vec(), 0));
     }
     let text = fs::read_to_string(path)?;
     let blocks: Vec<srt::SrtBlock> = serde_json::from_str(&text)?;
@@ -179,12 +225,7 @@ fn load_partial(
     while idx < blocks.len() && blocks[idx].text != original[idx].text {
         idx += 1;
     }
-    let start = idx.saturating_sub(4);
-    let history = original[start..idx]
-        .iter()
-        .map(|b| b.text.join("\n"))
-        .collect();
-    Ok((blocks, idx, history))
+    Ok((blocks, idx))
 }
 
 /// Save the current translation progress to disk.
@@ -261,9 +302,8 @@ mod tests {
         let mut translated = blocks.clone();
         translated[0].text = vec!["pt:a".into()];
         save_partial(&translated, &partial).unwrap();
-        let (loaded, idx, history) = load_partial(&blocks, &partial).unwrap();
+        let (loaded, idx) = load_partial(&blocks, &partial).unwrap();
         assert_eq!(idx, 1);
-        assert_eq!(history, vec!["a".to_string()]);
         assert_eq!(loaded[0].text, vec!["pt:a".to_string()]);
     }
 
@@ -316,10 +356,108 @@ mod tests {
             "1\n00:00:00,000 --> 00:00:01,000\nhello\n\n2\n00:00:01,000 --> 00:00:02,000\nworld\n",
         )
         .unwrap();
-        let out = process_file(&path, &MockTr, 50).unwrap();
+        let out = process_file(&path, &MockTr, 50, 1).unwrap();
         assert_eq!(out, dir.path().join("orig_pt_br.srt"));
         let translated = fs::read_to_string(out).unwrap();
         assert!(translated.contains("pt:hello"));
         assert!(translated.contains("pt:world"));
+    }
+
+    /// Writes an SRT with `count` one-line blocks ("line1", "line2", ...).
+    fn write_srt(path: &Path, count: usize) {
+        let text: String = (1..=count)
+            .map(|i| format!("{i}\n00:00:{i:02},000 --> 00:00:{i:02},500\nline{i}\n\n"))
+            .collect();
+        fs::write(path, text).unwrap();
+    }
+
+    /// Mock that sleeps briefly and records how many calls overlapped, and
+    /// the context it received, so we can check real parallelism.
+    struct SlowTr {
+        running: std::sync::atomic::AtomicUsize,
+        max_seen: std::sync::atomic::AtomicUsize,
+        fail: bool,
+    }
+    impl Translator for SlowTr {
+        /// Returns a fixed summary.
+        fn build_glossary(&self, _sample: &[String]) -> Result<String> {
+            Ok("sum".into())
+        }
+
+        /// Tracks concurrency, optionally fails, otherwise prefixes with `pt:`.
+        fn translate_batch(
+            &self,
+            _summary: &str,
+            prev: &[String],
+            lines: &[IndexedLine],
+            _target_locale: &str,
+        ) -> Result<Vec<IndexedLine>> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.running.fetch_add(1, SeqCst) + 1;
+            self.max_seen.fetch_max(now, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            self.running.fetch_sub(1, SeqCst);
+            if self.fail {
+                anyhow::bail!("boom");
+            }
+            // The first batch has no context; later ones get the previous English lines.
+            assert_eq!(prev.is_empty(), lines[0].index == 1);
+            Ok(lines
+                .iter()
+                .map(|l| IndexedLine {
+                    index: l.index,
+                    text: format!("pt:{}", l.text),
+                })
+                .collect())
+        }
+    }
+
+    fn slow(fail: bool) -> SlowTr {
+        SlowTr {
+            running: 0.into(),
+            max_seen: 0.into(),
+            fail,
+        }
+    }
+
+    /// Six one-line batches with 3 jobs: calls must overlap (max concurrency
+    /// above 1, never above 3) and the output must keep the original order.
+    #[test]
+    fn translates_batches_in_parallel_keeping_order() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("p.srt");
+        write_srt(&path, 6);
+        let tr = slow(false);
+        let out = process_file(&path, &tr, 1, 3).unwrap();
+        let max = tr.max_seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((2..=3).contains(&max), "max concurrency was {max}");
+        let text = fs::read_to_string(out).unwrap();
+        let positions: Vec<usize> = (1..=6)
+            .map(|i| text.find(&format!("pt:line{i}\n")).unwrap())
+            .collect();
+        assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// With jobs=1 nothing may overlap; jobs=0 must not hang and behaves as 1.
+    #[test]
+    fn single_job_is_sequential_and_zero_jobs_is_safe() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("s.srt");
+        write_srt(&path, 3);
+        let tr = slow(false);
+        process_file(&path, &tr, 1, 0).unwrap();
+        assert_eq!(tr.max_seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// If one parallel batch fails the whole run reports the error and no
+    /// final SRT is written (the user can re-run and resume).
+    #[test]
+    fn failing_batch_returns_error_and_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("f.srt");
+        write_srt(&path, 4);
+        let tr = slow(true);
+        assert!(process_file(&path, &tr, 1, 2).is_err());
+        assert!(!dir.path().join("f_pt_br.srt").exists());
     }
 }
