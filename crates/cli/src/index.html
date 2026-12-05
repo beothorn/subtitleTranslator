@@ -8,7 +8,7 @@
   body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #222; }
   h1 { font-size: 1.4rem; }
   label { display: block; font-weight: 600; margin-top: 1rem; }
-  input { width: 100%; box-sizing: border-box; padding: .5rem; font-size: 1rem; }
+  input, select { width: 100%; box-sizing: border-box; padding: .5rem; font-size: 1rem; }
   button { margin-top: 1rem; padding: .6rem 1.4rem; font-size: 1rem; cursor: pointer; }
   button:disabled { cursor: not-allowed; opacity: .5; }
   #mode { margin-top: .4rem; font-weight: 600; }
@@ -31,6 +31,14 @@
 <input id="key" type="password" placeholder="sk-... leave empty to translate offline" autocomplete="off">
 <div id="mode" class="offline">Will use offline translation</div>
 
+<label for="engine">Offline engine <small>(used when no key is typed)</small></label>
+<select id="engine">
+  <option value="argos">Argos Translate: default, small, fast</option>
+  <option value="opus-small">Opus-MT small: very light (about 75 MB), fastest, basic quality</option>
+  <option value="opus-big">Opus-MT big: light (about 230 MB), better quality, slower</option>
+  <option value="llm">Tiny LLM, Gemma 3 1B (about 0.8 GB): slowest, experimental</option>
+</select>
+
 <button id="start">Start translating</button>
 
 <div id="result"></div>
@@ -48,6 +56,7 @@ function updateMode() {
   const openai = $("key").value.trim() !== "";
   $("mode").textContent = openai ? "Will use OpenAI (gpt-5-nano)" : "Will use offline translation";
   $("mode").className = openai ? "openai" : "offline";
+  $("engine").disabled = openai;
 }
 $("key").addEventListener("input", updateMode);
 
@@ -91,7 +100,7 @@ $("start").addEventListener("click", async () => {
   next = 0;
   const res = await fetch("/start", {
     method: "POST",
-    body: JSON.stringify({ path: $("path").value, api_key: $("key").value }),
+    body: JSON.stringify({ path: $("path").value, api_key: $("key").value, engine: $("engine").value }),
   });
   const data = await res.json();
   if (!res.ok) showResult(data.error, true);

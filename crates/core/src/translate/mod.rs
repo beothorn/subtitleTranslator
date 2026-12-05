@@ -12,6 +12,16 @@ use tracing::{debug, info, trace};
 /// Default number of subtitle lines translated per batch.
 pub const DEFAULT_BATCH_SIZE: usize = 50;
 
+/// Extension of the translated subtitle: `Movie.mkv` -> `Movie.por.srt`.
+/// "por" is the ISO 639-2 code of Portuguese, which media players (Jellyfin,
+/// Plex, Emby...) use to recognise the language of an external subtitle.
+pub const OUTPUT_EXTENSION: &str = "por.srt";
+
+/// Path of the translated subtitle for `input` (a video or an English SRT).
+pub fn output_path(input: &Path) -> PathBuf {
+    input.with_extension(OUTPUT_EXTENSION)
+}
+
 /// Default number of batches sent to the translator at the same time.
 pub const DEFAULT_JOBS: usize = 4;
 
@@ -166,14 +176,7 @@ pub fn process_file(
         info!("completed {done}%");
     }
 
-    let out_path = if is_srt {
-        input.with_file_name(format!(
-            "{}_pt_br.srt",
-            input.file_stem().unwrap_or_default().to_string_lossy()
-        ))
-    } else {
-        input.with_extension("srt")
-    };
+    let out_path = output_path(input);
     info!("writing output to {}", out_path.display());
     let out_content = srt::format(&blocks);
     fs::write(&out_path, out_content)?;
@@ -358,10 +361,27 @@ mod tests {
         )
         .unwrap();
         let out = process_file(&path, &MockTr, 50, 1).unwrap();
-        assert_eq!(out, dir.path().join("orig_pt_br.srt"));
+        assert_eq!(out, dir.path().join("orig.por.srt"));
         let translated = fs::read_to_string(out).unwrap();
         assert!(translated.contains("pt:hello"));
         assert!(translated.contains("pt:world"));
+    }
+
+    /// The translated subtitle always ends with `.por.srt`, for videos and SRTs alike.
+    #[test]
+    fn output_path_ends_with_por_srt() {
+        assert_eq!(
+            output_path(Path::new("/m/Movie.mkv")),
+            Path::new("/m/Movie.por.srt")
+        );
+        assert_eq!(
+            output_path(Path::new("/m/subs.srt")),
+            Path::new("/m/subs.por.srt")
+        );
+        assert_eq!(
+            output_path(Path::new("Movie.2020.mp4")),
+            Path::new("Movie.2020.por.srt")
+        );
     }
 
     /// Writes an SRT with `count` one-line blocks ("line1", "line2", ...).
@@ -459,6 +479,6 @@ mod tests {
         write_srt(&path, 4);
         let tr = slow(true);
         assert!(process_file(&path, &tr, 1, 2).is_err());
-        assert!(!dir.path().join("f_pt_br.srt").exists());
+        assert!(!dir.path().join("f.por.srt").exists());
     }
 }

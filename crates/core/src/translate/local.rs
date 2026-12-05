@@ -13,10 +13,18 @@ use tracing::{debug, trace};
 /// Where the offline translation server listens when nothing else is set.
 const DEFAULT_URL: &str = "http://127.0.0.1:5000";
 
+/// The offline engines the server can run, from the lightest to the heaviest
+/// in quality terms: Argos (default), the two Opus-MT sizes and a tiny LLM.
+pub const ENGINES: [&str; 4] = ["argos", "opus-small", "opus-big", "llm"];
+
+/// Engine used when none is chosen.
+pub const DEFAULT_ENGINE: &str = "argos";
+
 /// Translator that delegates to a LibreTranslate-compatible server.
 pub struct LocalTranslator {
     client: Client,
     url: String,
+    engine: String,
 }
 
 /// One subtitle text split into the pieces that are sent to the server,
@@ -32,9 +40,18 @@ struct Prepared {
 
 impl LocalTranslator {
     /// Create a translator. The server URL is `url`, else `OFFLINE_URL`, else
-    /// `DEFAULT_URL`.
-    pub fn new(url: Option<String>) -> Result<Self> {
+    /// `DEFAULT_URL`. `engine` is one of `ENGINES` (default `DEFAULT_ENGINE`);
+    /// an unknown name is an error so a typo is not silently ignored.
+    pub fn new(url: Option<String>, engine: Option<String>) -> Result<Self> {
         trace!("LocalTranslator::new");
+        let engine = engine
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ENGINE.to_string());
+        if !ENGINES.contains(&engine.as_str()) {
+            return Err(anyhow!(
+                "unknown offline engine '{engine}', use one of {ENGINES:?}"
+            ));
+        }
         let url = url
             .filter(|u| !u.trim().is_empty())
             .or_else(|| std::env::var("OFFLINE_URL").ok())
@@ -44,8 +61,12 @@ impl LocalTranslator {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(600))
             .build()?;
-        debug!("using offline server {url}");
-        Ok(Self { client, url })
+        debug!("using offline server {url} engine {engine}");
+        Ok(Self {
+            client,
+            url,
+            engine,
+        })
     }
 
     /// Send `texts` in one request and return the translations in the same order.
@@ -56,7 +77,10 @@ impl LocalTranslator {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let body = json!({"q": texts, "source": "en", "target": target, "format": "text"});
+        let body = json!({
+            "q": texts, "source": "en", "target": target,
+            "format": "text", "engine": self.engine,
+        });
         let url = format!("{}/translate", self.url.trim_end_matches('/'));
         let resp = self
             .client
@@ -263,7 +287,7 @@ mod tests {
             then.status(200)
                 .json_body(json!({"translatedText": ["Oi", "Olá", "Tchau"]}));
         });
-        let tr = LocalTranslator::new(Some(server.base_url())).unwrap();
+        let tr = LocalTranslator::new(Some(server.base_url()), None).unwrap();
         let out = tr.translate_batch("", &[], &lines(), "pt-BR").unwrap();
         m.assert();
         assert_eq!(
@@ -292,7 +316,7 @@ mod tests {
             then.status(200)
                 .json_body(json!({"translatedText": ["Oi"]}));
         });
-        let tr = LocalTranslator::new(Some(server.base_url())).unwrap();
+        let tr = LocalTranslator::new(Some(server.base_url()), None).unwrap();
         assert!(tr.translate_batch("", &[], &lines(), "pt-BR").is_err());
     }
 
@@ -305,7 +329,7 @@ mod tests {
             then.status(500)
                 .json_body(json!({"error": "model missing"}));
         });
-        let tr = LocalTranslator::new(Some(server.base_url())).unwrap();
+        let tr = LocalTranslator::new(Some(server.base_url()), None).unwrap();
         let err = tr.translate_batch("", &[], &lines(), "pt-BR").unwrap_err();
         assert!(err.to_string().contains("500"));
     }
@@ -313,15 +337,37 @@ mod tests {
     /// With nothing listening the error tells the user which URL failed.
     #[test]
     fn unreachable_server_has_clear_error() {
-        let tr = LocalTranslator::new(Some("http://127.0.0.1:9".into())).unwrap();
+        let tr = LocalTranslator::new(Some("http://127.0.0.1:9".into()), None).unwrap();
         let err = tr.translate_batch("", &[], &lines(), "pt-BR").unwrap_err();
         assert!(err.to_string().contains("not reachable"));
+    }
+
+    /// The chosen engine is sent to the server, and an unknown engine name is
+    /// rejected up front instead of failing on the first request.
+    #[test]
+    fn engine_is_sent_and_validated() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(httpmock::Method::POST)
+                .path("/translate")
+                .body_contains("\"engine\":\"opus-big\"");
+            then.status(200)
+                .json_body(json!({"translatedText": ["Oi", "Olá", "Tchau"]}));
+        });
+        let tr = LocalTranslator::new(Some(server.base_url()), Some("opus-big".into())).unwrap();
+        tr.translate_batch("", &[], &lines(), "pt-BR").unwrap();
+        m.assert();
+        assert!(LocalTranslator::new(None, Some("magic".into())).is_err());
+        assert_eq!(
+            LocalTranslator::new(None, Some(" ".into())).unwrap().engine,
+            "argos"
+        );
     }
 
     /// The glossary step is a no-op returning an empty summary.
     #[test]
     fn glossary_is_empty() {
-        let tr = LocalTranslator::new(None).unwrap();
+        let tr = LocalTranslator::new(None, None).unwrap();
         assert_eq!(tr.build_glossary(&["x".into()]).unwrap(), "");
     }
 }

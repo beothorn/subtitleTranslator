@@ -2,6 +2,7 @@
 # Paste it in ZimaOS: App Store -> "+" -> "Install a customized app" -> Docker
 # Compose. Then open the app (port 8080) and use the page. See the README.
 #
+# The page asks for the user and password set below (SUBTRA_USER / SUBTRA_PASSWORD).
 # On the page you type the folder to analyse and, optionally, an OpenAI key.
 # Without a key the translation is offline (no internet needed).
 name: subtra
@@ -12,6 +13,9 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
+    environment:
+      - SUBTRA_USER=admin           # <- login of the web page (change it)
+      - SUBTRA_PASSWORD=change-me   # <- password of the web page (CHANGE IT)
     volumes:
       - /DATA/Media:/media          # <- change to the folder with your videos
       - /DATA/AppData/subtra:/data  # cache lives here

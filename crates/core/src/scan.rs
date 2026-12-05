@@ -5,6 +5,7 @@
 //! ffprobe/ffmpeg on them again. It is meant for "run on demand" use, e.g. a
 //! container that scans a media folder every time it is started.
 
+use crate::translate::output_path;
 use crate::video::NO_ENGLISH_SUBTITLES;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -66,8 +67,8 @@ pub fn scan(
         let key = video.display().to_string();
         let cached = cache.get(&key);
         let unchanged = cached.map(|e| (e.size, e.mtime)) == Some(fingerprint);
-        if unchanged || video.with_extension("srt").exists() {
-            debug!("skipping {key}: cached or already has an .srt");
+        if unchanged || output_path(&video).exists() {
+            debug!("skipping {key}: cached or already has a .por.srt");
             summary.skipped += 1;
             continue;
         }
@@ -165,7 +166,7 @@ mod tests {
     }
 
     /// Real scenario: the first scan translates every video (also in subfolders),
-    /// ignores non-videos and files that already have an .srt; a second scan
+    /// ignores non-videos and files that already have a .por.srt; a second scan
     /// does nothing because the cache remembers the work.
     #[test]
     fn scans_once_then_uses_cache() {
@@ -174,7 +175,7 @@ mod tests {
         touch(&media.join("a.mkv"));
         touch(&media.join("sub/b.MP4"));
         touch(&media.join("c.mkv"));
-        touch(&media.join("c.srt"));
+        touch(&media.join("c.por.srt"));
         touch(&media.join("notes.txt"));
         let cache = dir.path().join("cache/c.json");
         let mut seen = Vec::new();

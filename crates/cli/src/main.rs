@@ -50,6 +50,10 @@ struct Cli {
     #[arg(long)]
     offline_url: Option<String>,
 
+    /// Offline engine: argos (default), opus-small, opus-big or llm.
+    #[arg(long)]
+    engine: Option<String>,
+
     /// OpenAI API key (only for --backend openai). Falls back to OPENAI_API_KEY.
     #[arg(long)]
     api_key: Option<String>,
@@ -90,7 +94,10 @@ struct Cli {
 /// OpenAI-only options are ignored for the offline backend and vice versa.
 fn build_translator(cli: &Cli) -> Result<Box<dyn Translator + Sync>> {
     match cli.backend {
-        Backend::Offline => Ok(Box::new(LocalTranslator::new(cli.offline_url.clone())?)),
+        Backend::Offline => Ok(Box::new(LocalTranslator::new(
+            cli.offline_url.clone(),
+            cli.engine.clone(),
+        )?)),
         Backend::Openai => Ok(Box::new(OpenAiTranslator::new(
             cli.api_key.clone(),
             cli.model.clone(),
@@ -124,7 +131,17 @@ fn run_server(cli: &Cli, filter: EnvFilter) -> Result<()> {
         .cache
         .clone()
         .unwrap_or_else(|| cli.root.join(".subtra_cache.json"));
-    let state = server::AppState::new(cli.root.clone(), cache, cli.batch_size, cli.jobs, log);
+    let auth = server::auth_from_env()?;
+    let state = server::AppState::new(
+        server::Settings {
+            root: cli.root.clone(),
+            cache,
+            batch_size: cli.batch_size,
+            jobs: cli.jobs,
+            auth,
+        },
+        log,
+    );
     server::run(state, cli.port)
 }
 

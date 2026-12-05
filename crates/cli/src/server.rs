@@ -5,13 +5,16 @@
 //! engine. Only one job runs at a time.
 
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use subtra_core::scan::scan;
 use subtra_core::translate::{
-    local::LocalTranslator, openai::OpenAiTranslator, process_file, Translator,
+    local::{LocalTranslator, ENGINES},
+    openai::OpenAiTranslator,
+    process_file, Translator,
 };
 use tiny_http::{Header, Response, Server};
 use tracing::{error, info, trace};
@@ -94,30 +97,37 @@ struct JobState {
     result: String,
 }
 
+/// Fixed settings of the server, decided at startup.
+pub struct Settings {
+    /// Only folders inside this one can be analysed.
+    pub root: PathBuf,
+    pub cache: PathBuf,
+    pub batch_size: usize,
+    pub jobs: usize,
+    /// (user, password) for HTTP Basic authentication; `None` means no login.
+    pub auth: Option<(String, String)>,
+}
+
 /// Everything the request handlers share.
 pub struct AppState {
     root: PathBuf,
     cache: PathBuf,
     batch_size: usize,
     jobs: usize,
+    auth: Option<(String, String)>,
     log: SharedLog,
     job: Mutex<JobState>,
 }
 
 impl AppState {
-    /// Create the shared state. Only folders inside `root` can be analysed.
-    pub fn new(
-        root: PathBuf,
-        cache: PathBuf,
-        batch_size: usize,
-        jobs: usize,
-        log: SharedLog,
-    ) -> Arc<Self> {
+    /// Create the shared state from the startup settings.
+    pub fn new(settings: Settings, log: SharedLog) -> Arc<Self> {
         Arc::new(Self {
-            root,
-            cache,
-            batch_size,
-            jobs,
+            root: settings.root,
+            cache: settings.cache,
+            batch_size: settings.batch_size,
+            jobs: settings.jobs,
+            auth: settings.auth,
             log,
             job: Mutex::new(JobState::default()),
         })
@@ -127,6 +137,65 @@ impl AppState {
     fn job(&self) -> MutexGuard<'_, JobState> {
         self.job.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// Read the login from `SUBTRA_USER` and `SUBTRA_PASSWORD` (set in the compose
+/// file). Both set: login required. Both missing: no login (with a warning).
+/// Only one set is a configuration mistake, so we refuse to start.
+pub fn auth_from_env() -> Result<Option<(String, String)>> {
+    trace!("auth_from_env");
+    let user = std::env::var("SUBTRA_USER").ok().filter(|v| !v.is_empty());
+    let password = std::env::var("SUBTRA_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty());
+    match (user, password) {
+        (Some(user), Some(password)) => {
+            if password == "change-me" {
+                tracing::warn!("SUBTRA_PASSWORD is still the example value 'change-me', please change it in the compose file");
+            }
+            Ok(Some((user, password)))
+        }
+        (None, None) => {
+            tracing::warn!("SUBTRA_USER/SUBTRA_PASSWORD not set: the web page has NO login");
+            Ok(None)
+        }
+        _ => Err(anyhow!(
+            "set both SUBTRA_USER and SUBTRA_PASSWORD, or neither"
+        )),
+    }
+}
+
+/// Compare two strings without stopping at the first difference, so the time
+/// taken does not reveal how much of a guess was right.
+fn same_secret(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    a.len() == b.len() && diff == 0
+}
+
+/// Check an `Authorization: Basic ...` header against the configured login.
+/// With no login configured every request is allowed.
+fn authorized(state: &AppState, header: Option<&str>) -> bool {
+    trace!("authorized: checking credentials");
+    let Some((user, password)) = &state.auth else {
+        return true;
+    };
+    let decoded = header
+        .and_then(|h| h.strip_prefix("Basic "))
+        .and_then(|b64| {
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .ok()
+        })
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let Some((given_user, given_password)) = decoded.as_deref().and_then(|d| d.split_once(':'))
+    else {
+        return false;
+    };
+    // Evaluate both so a wrong user takes as long as a wrong password.
+    let user_ok = same_secret(given_user, user);
+    let password_ok = same_secret(given_password, password);
+    user_ok && password_ok
 }
 
 /// An HTTP answer, independent of the server library so it can be tested.
@@ -167,15 +236,24 @@ pub fn run(state: Arc<AppState>, port: u16) -> Result<()> {
             .as_reader()
             .take(MAX_BODY_BYTES)
             .read_to_string(&mut body);
+        let authorization = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Authorization"))
+            .map(|h| h.value.as_str().to_string());
         let reply = match read {
-            Ok(_) => route(&state, &method, &url, &body),
+            Ok(_) => handle(&state, &method, &url, &body, authorization.as_deref()),
             Err(e) => error_reply(400, &format!("bad request body: {e}")),
         };
         let mut response = Response::from_string(reply.body).with_status_code(reply.status);
-        for (name, value) in [
+        let mut headers = vec![
             ("Content-Type", reply.content_type),
             ("Cache-Control", "no-store"),
-        ] {
+        ];
+        if reply.status == 401 {
+            headers.push(("WWW-Authenticate", "Basic realm=\"Subtitle Translator\""));
+        }
+        for (name, value) in headers {
             response.add_header(Header::from_bytes(name, value).expect("static header"));
         }
         if let Err(e) = request.respond(response) {
@@ -183,6 +261,22 @@ pub fn run(state: Arc<AppState>, port: u16) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Answer one request: first the login check, then the real routing.
+/// Pay attention: the check happens for EVERY path, including the page itself.
+fn handle(
+    state: &Arc<AppState>,
+    method: &str,
+    url: &str,
+    body: &str,
+    authorization: Option<&str>,
+) -> Reply {
+    trace!("handle {method} {url}");
+    if !authorized(state, authorization) {
+        return error_reply(401, "Login required");
+    }
+    route(state, method, url, body)
 }
 
 /// Decide what to answer to one request: the page, the status or "start".
@@ -228,6 +322,10 @@ fn start_reply(state: &Arc<AppState>, body: &str) -> Reply {
     let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let path = request["path"].as_str().unwrap_or("");
     let key = request["api_key"].as_str().unwrap_or("").trim().to_string();
+    let engine = request["engine"].as_str().unwrap_or("").to_string();
+    if !engine.is_empty() && !ENGINES.contains(&engine.as_str()) {
+        return error_reply(400, &format!("Unknown engine: {engine}"));
+    }
     let dir = match validate_path(&state.root, path) {
         Ok(dir) => dir,
         Err((status, message)) => return error_reply(status, &message),
@@ -245,7 +343,7 @@ fn start_reply(state: &Arc<AppState>, body: &str) -> Reply {
     }
     let mode = mode_name(&key);
     let worker_state = Arc::clone(state);
-    std::thread::spawn(move || run_job(worker_state, dir, key));
+    std::thread::spawn(move || run_job(worker_state, dir, key, engine));
     json_reply(200, json!({ "started": true, "mode": mode }))
 }
 
@@ -297,15 +395,21 @@ impl Drop for FinishGuard {
 /// The background job: build the translator, scan the folder and store the
 /// final result. The key is only used to build the translator; it is never
 /// logged or stored.
-fn run_job(state: Arc<AppState>, dir: PathBuf, key: String) {
+fn run_job(state: Arc<AppState>, dir: PathBuf, key: String, engine: String) {
     trace!("run_job dir={}", dir.display());
     let _guard = FinishGuard(Arc::clone(&state));
+    // Only the offline mode has an engine to show; the key itself is never logged.
+    let engine_text = if key.is_empty() {
+        format!(" ({engine})")
+    } else {
+        String::new()
+    };
     info!(
-        "starting analysis of {} using {} translation",
+        "starting analysis of {} using {} translation{engine_text}",
         dir.display(),
         mode_name(&key)
     );
-    let outcome = translate_folder(&state, &dir, &key);
+    let outcome = translate_folder(&state, &dir, &key, &engine);
     let mut job = state.job();
     match outcome {
         Ok(text) => job.result = text,
@@ -318,10 +422,10 @@ fn run_job(state: Arc<AppState>, dir: PathBuf, key: String) {
 }
 
 /// Scan `dir` and translate pending videos. Returns the text of the final result.
-fn translate_folder(state: &AppState, dir: &Path, key: &str) -> Result<String> {
+fn translate_folder(state: &AppState, dir: &Path, key: &str, engine: &str) -> Result<String> {
     trace!("translate_folder dir={}", dir.display());
     let translator: Box<dyn Translator + Sync> = if key.is_empty() {
-        Box::new(LocalTranslator::new(None)?)
+        Box::new(LocalTranslator::new(None, Some(engine.to_string()))?)
     } else {
         Box::new(OpenAiTranslator::new(Some(key.to_string()), None)?)
     };
@@ -351,10 +455,13 @@ mod tests {
     /// Builds a state whose root is `root`, with the cache inside `cache_dir`.
     fn state_for(root: &Path, cache_dir: &Path) -> Arc<AppState> {
         AppState::new(
-            root.to_path_buf(),
-            cache_dir.join("cache.json"),
-            50,
-            1,
+            Settings {
+                root: root.to_path_buf(),
+                cache: cache_dir.join("cache.json"),
+                batch_size: 50,
+                jobs: 1,
+                auth: None,
+            },
             SharedLog::default(),
         )
     }
@@ -486,6 +593,117 @@ mod tests {
         wait_finished(&state);
         let status = route(&state, "GET", "/status?since=0", "").body;
         assert!(!status.contains("sk-very-secret"));
+    }
+
+    /// Builds a state that requires the login admin / secret.
+    fn state_with_login(dir: &Path) -> Arc<AppState> {
+        AppState::new(
+            Settings {
+                root: dir.to_path_buf(),
+                cache: dir.join("cache.json"),
+                batch_size: 50,
+                jobs: 1,
+                auth: Some(("admin".into(), "secret".into())),
+            },
+            SharedLog::default(),
+        )
+    }
+
+    /// Basic auth header value for the given user and password.
+    fn basic(user: &str, password: &str) -> String {
+        let raw = format!("{user}:{password}");
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        )
+    }
+
+    /// With a login configured, nothing is served without correct credentials
+    /// (not even the page, the status or /start), and the right ones work.
+    #[test]
+    fn login_is_required_everywhere() {
+        let dir = tempdir().unwrap();
+        let state = state_with_login(dir.path());
+        let body = json!({"path": dir.path().to_str().unwrap()}).to_string();
+        for (method, url) in [("GET", "/"), ("GET", "/status"), ("POST", "/start")] {
+            assert_eq!(
+                handle(&state, method, url, &body, None).status,
+                401,
+                "{url}"
+            );
+            let wrong = basic("admin", "nope");
+            assert_eq!(handle(&state, method, url, &body, Some(&wrong)).status, 401);
+            let wrong_user = basic("root", "secret");
+            assert_eq!(
+                handle(&state, method, url, &body, Some(&wrong_user)).status,
+                401
+            );
+        }
+        assert_eq!(
+            handle(&state, "GET", "/", "", Some("Bearer abc")).status,
+            401
+        );
+        assert_eq!(
+            handle(&state, "GET", "/", "", Some("Basic !!!notbase64")).status,
+            401
+        );
+        let good = basic("admin", "secret");
+        assert_eq!(handle(&state, "GET", "/", "", Some(&good)).status, 200);
+        // A password containing ':' must still work (only the first ':' splits).
+        let colon = AppState::new(
+            Settings {
+                auth: Some(("a".into(), "b:c".into())),
+                ..settings_for(dir.path())
+            },
+            SharedLog::default(),
+        );
+        assert_eq!(
+            handle(&colon, "GET", "/", "", Some(&basic("a", "b:c"))).status,
+            200
+        );
+    }
+
+    /// Without any login configured the page is open (a warning is logged at startup).
+    #[test]
+    fn no_login_configured_means_open() {
+        let dir = tempdir().unwrap();
+        let state = state_for(dir.path(), dir.path());
+        assert_eq!(handle(&state, "GET", "/", "", None).status, 200);
+    }
+
+    /// Both variables or none: only one of them is a startup error.
+    #[test]
+    fn auth_env_rules() {
+        std::env::remove_var("SUBTRA_USER");
+        std::env::remove_var("SUBTRA_PASSWORD");
+        assert_eq!(auth_from_env().unwrap(), None);
+        std::env::set_var("SUBTRA_USER", "u");
+        assert!(auth_from_env().is_err());
+        std::env::set_var("SUBTRA_PASSWORD", "p");
+        assert_eq!(auth_from_env().unwrap(), Some(("u".into(), "p".into())));
+        std::env::remove_var("SUBTRA_USER");
+        std::env::remove_var("SUBTRA_PASSWORD");
+    }
+
+    /// An engine that does not exist is refused with 400 and no job starts.
+    #[test]
+    fn unknown_engine_is_rejected() {
+        let dir = tempdir().unwrap();
+        let state = state_for(dir.path(), dir.path());
+        let body = json!({"path": dir.path().to_str().unwrap(), "engine": "magic"}).to_string();
+        assert_eq!(route(&state, "POST", "/start", &body).status, 400);
+        assert!(!state.job().running);
+    }
+
+    /// Settings with no login, used as a base for tests.
+    fn settings_for(dir: &Path) -> Settings {
+        Settings {
+            root: dir.to_path_buf(),
+            cache: dir.join("cache.json"),
+            batch_size: 50,
+            jobs: 1,
+            auth: None,
+        }
     }
 
     /// The mode label rule: any non-blank key means OpenAI.
