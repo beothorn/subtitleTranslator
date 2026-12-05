@@ -6,28 +6,31 @@ Portuguese (pt-BR)**, writing an `.srt` file next to each video. It can work
 for better quality.
 
 * [Install on ZimaOS (easiest)](#install-on-zimaos)
+* [Using the web page](#using-the-web-page)
 * [Offline vs OpenAI](#offline-or-openai-which-one)
-* [Other ways to run it](#running-without-the-zimaos-ui-docker-command-line) and [build from source](#command-line-usage-without-docker)
+* [Docker command line](#running-without-the-zimaos-ui-docker-command-line) and [build from source](#command-line-usage-without-docker)
 
 ---
 
 ## Install on ZimaOS
 
-You do not need to build or install anything by hand: a ready-made Docker image is
-published on GitHub and ZimaOS downloads it for you. It already contains the
-translator, `ffmpeg`, `mkvtoolnix` and the offline translation model.
+The ZimaOS version is a small **web server on port 8080**. You open its page, type the
+folder with your videos, press one button, and it finds the videos and writes the
+translated `.srt` files. You do not need to build or install anything by hand: a
+ready-made Docker image is published on GitHub and ZimaOS downloads it for you. It
+already contains the translator, `ffmpeg`, `mkvtoolnix` and the offline translation model.
 
 ### What you need
 
 * A ZimaOS machine (ZimaBoard, ZimaCube, or any x86-64 PC running ZimaOS) with
-  internet **only for the installation**.
+  internet **for the installation** (and for OpenAI, if you choose to use it).
 * About **3 GB** of free disk space for the image.
 * Your videos in a folder of the machine, for example `/DATA/Media`.
   Each video must have an **English subtitle track inside the file**
   (typical `.mkv` / `.mp4` files). Subtitles that are pictures (Blu-ray PGS /
   DVD) cannot be read; text subtitles (SubRip/SRT/ASS) work.
 
-### Step by step (offline translation)
+### Step by step
 
 1. Open the ZimaOS web interface and go to the **App Store**.
 2. Click the **"+" / Custom Install** button (top right) and choose
@@ -41,8 +44,9 @@ translator, `ffmpeg`, `mkvtoolnix` and the offline translation model.
      subtra:
        image: ghcr.io/beothorn/subtitletranslator:latest
        container_name: subtra
-       restart: "no"
-       command: ["--scan", "/media", "--cache", "/data/cache.json"]
+       restart: unless-stopped
+       ports:
+         - "8080:8080"
        volumes:
          - /DATA/Media:/media          # <- change to the folder with your videos
          - /DATA/AppData/subtra:/data  # cache lives here
@@ -50,51 +54,62 @@ translator, `ffmpeg`, `mkvtoolnix` and the offline translation model.
 
 4. **Change the left side of the `/media` line** to the folder that contains your
    videos (it is scanned recursively, subfolders included). Keep `:/media` as is.
-   Do not touch the rest.
+   Do not touch the rest. **Only folders inside this one can be analysed.**
 5. Click **Install** / **Submit**. ZimaOS downloads the image (a large download, the
    image is about 2 GB; only the first time) and starts the app.
-6. The app starts translating right away. When it has finished it **stops by
-   itself**; that is normal, it is not a crash. The `.srt` files appear next to
-   your videos, with the same name (`Movie.mkv` -> `Movie.srt`).
+6. Click the **Subtitle Translator** tile on the ZimaOS dashboard, or open
+   `http://<your-zima-ip>:8080` in any browser on your network.
 
-### Following the progress
+The app keeps running; it does nothing until you press the button.
 
-* In the ZimaOS dashboard click the three dots on the **Subtitle Translator** app
-  and open **Logs**. You will see lines such as `translating lines 1-200 of 1004`
-  and `completed 35%`, with an estimated time remaining, and finally
-  `scan finished summary=ScanSummary { translated: 3, skipped: 12, failed: 0 }`.
-* Or, over SSH: `docker logs -f subtra`.
+---
 
-### Translating new videos later
+## Using the web page
 
-Just **start the app again** (click the app tile, or three dots -> **Start**).
-It scans the folder again and only works on what is new. This is fast because of
-the cache:
+The page has:
 
-* Videos that already have an `.srt` next to them are skipped.
-* Every processed video is remembered in `/DATA/AppData/subtra/cache.json`
-  (by path, size and date), including videos **without English subtitles**, so
-  they are not analysed again and again.
-* If a video fails (for example, the machine ran out of disk), it is **not**
-  remembered and is retried the next time.
-* If you stop the app in the middle of a video, the next start **resumes** that
-  video where it stopped.
+| Field | What to do |
+|---|---|
+| **Folder to analyse** | The folder to scan, as the container sees it. It starts as `/media`, which is the folder you chose in step 4. You can type a subfolder, e.g. `/media/Series/Show 1`. Folders outside `/media` are refused. |
+| **OpenAI API key (optional)** | Leave it **empty** to translate **offline**. Type a key (`sk-...`) to translate with **OpenAI**. |
+| **Label under the key** | Tells you which engine will be used: *"Will use offline translation"* or *"Will use OpenAI (gpt-5-nano)"*. It changes as you type. |
+| **Start translating** | Finds the videos in the folder (subfolders included) and translates every one that has no `.srt` yet. The button is disabled while it works. |
+| **Result box** | When it finishes, shows how many videos were translated, skipped and failed, and lists the translated ones. Errors show up here too (in red). |
+| **Log** | Live log of what is happening: each video, each batch, the percentage, the estimated time remaining, and any error. |
 
-To redo a video: delete its `.srt` **and** delete the cache file (or just its
-entry). To redo everything: delete `/DATA/AppData/subtra/cache.json` and the
-`.srt` files you want regenerated.
+The result is a `Movie.srt` file next to each `Movie.mkv`. Jellyfin, Plex, Emby and the
+ZimaOS player pick it up automatically after a library refresh. To have the language
+label shown, rename it to `Movie.pt-BR.srt`.
 
-### Using it with Jellyfin / Plex / Emby / the ZimaOS player
+Things to know:
 
-The subtitle is saved as `Movie.srt` next to `Movie.mkv`. These players pick it up
-automatically after a library refresh. If you want the language label to show,
-rename it to `Movie.pt-BR.srt`.
+* **Only one job at a time.** You can close the page; the job keeps running in the
+  container. When you open the page again you see the result of the last job (the log
+  is cleared when a new job starts). The same log is available in the ZimaOS logs of
+  the app, or with `docker logs -f subtra`.
+* **Translating new videos later:** open the page and press the button again. It only
+  works on what is new, and it is fast because of the cache:
+  * Videos that already have an `.srt` next to them are skipped.
+  * Every processed video is remembered in `/DATA/AppData/subtra/cache.json`
+    (by path, size and date), including videos **without English subtitles**, so
+    they are not analysed again and again.
+  * A video that fails (for example, out of disk) is **not** remembered and is
+    retried the next time.
+  * If you restart the app in the middle of a video, it **resumes** that video
+    where it stopped.
+* **To redo a video:** delete its `.srt` **and** delete the cache file (or its
+  entry). To redo everything: delete `/DATA/AppData/subtra/cache.json` and the `.srt`
+  files you want regenerated.
+* **The key** you type is sent only to OpenAI. It is not saved, not written in the log
+  and not shown again; the page has to be filled in again each time you open it.
+  The server has no password, so anyone who can open the page can start translations
+  (with their own key, or offline). Do not expose port 8080 to the internet.
 
 ---
 
 ## Offline or OpenAI: which one?
 
-| | Offline (default) | OpenAI |
+| | Offline (no key) | OpenAI (key typed) |
 |---|---|---|
 | Needs internet / account | No (only to download the image) | Yes, an OpenAI API key |
 | Cost | Free | A few cents per movie (see below) |
@@ -104,59 +119,54 @@ rename it to `Movie.pt-BR.srt`.
 
 ### Offline
 
-This is what the steps above install. The model translates English to
+The default when the key field is empty. The model translates English to
 **Brazilian** Portuguese (not European) and runs on a plain CPU, no GPU needed.
-The first translated line of each start is slower, because the model is loading.
-After the first run, you can even **unplug the internet**; nothing else is needed.
+The first translation after the app starts is slower, because the model is loading.
+After the image is downloaded, you can even **unplug the internet**.
 
 ### With OpenAI
 
-1. Get an API key at <https://platform.openai.com/api-keys> (you need billing
-   credit on the account).
-2. In ZimaOS, install a second custom app with
-   [docker-compose.openai.yml](docker-compose.openai.yml):
-
-   ```yaml
-   name: subtra-openai
-   services:
-     subtra:
-       image: ghcr.io/beothorn/subtitletranslator:latest
-       container_name: subtra-openai
-       restart: "no"
-       command: ["--backend", "openai", "--model", "gpt-5-nano", "--scan", "/media", "--cache", "/data/cache.json"]
-       environment:
-         - OPENAI_API_KEY=sk-REPLACE_ME
-       volumes:
-         - /DATA/Media:/media
-         - /DATA/AppData/subtra:/data
-   ```
-
-3. Replace `sk-REPLACE_ME` with your key and change the media folder, as before.
-4. Install and it runs like the offline one (scan, translate, stop).
+1. Get an API key at <https://platform.openai.com/api-keys> (the account needs billing
+   credit).
+2. Paste it in the **OpenAI API key** field on the page. The label changes to
+   *Will use OpenAI (gpt-5-nano)*. Press **Start translating**.
 
 Notes:
 
-* **Models.** `gpt-5-nano` is the cheap default. Change the name after `--model`
-  to use another one (for example `gpt-6-luna`, `gpt-5-mini`). The list of
-  models your key can use:
+* **Model.** The web page always uses the cheap `gpt-5-nano`. To use another model,
+  set the `OPENAI_MODEL` environment variable of the app (for example `gpt-6-luna`)
+  by adding it to the compose file:
+
+  ```yaml
+      environment:
+        - OPENAI_MODEL=gpt-6-luna
+  ```
+
+  The models your key can use are listed by
   `curl -s https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"`.
 * **Cost.** Roughly 1,000 subtitle lines (a movie or a long episode) is about
   40,000 input and 25,000 output tokens, which is a few cents with the cheap
   models (about 2-3 cents with `gpt-6-luna` at $0.10 / $0.50 per million tokens;
-  check OpenAI's pricing page, prices change).
-* **Your key** is written in the app's settings, so anyone with access to your
-  ZimaOS admin can read it. Use a key with a spending limit.
-* **Both apps share the same cache.** A video translated by one is skipped by the
-  other. To re-translate a video with a different engine, delete its `.srt` and
-  the cache file.
-* Speed: `--jobs N` (default 4) controls how many batches go to OpenAI at once.
-  Add `"--jobs", "8"` to `command` for more, if your account's rate limit allows.
+  check OpenAI's pricing page, prices change). Use a key with a spending limit.
+* **A video translated offline is not redone with OpenAI** (it already has an `.srt`).
+  Delete the `.srt` and the cache file to redo it.
 
 ---
 
 ## Running without the ZimaOS UI (Docker command line)
 
-Over SSH on the ZimaOS machine (or on any computer with Docker). Offline:
+Over SSH on the ZimaOS machine (or on any computer with Docker).
+
+The web page (same as the ZimaOS app):
+
+```bash
+docker run -d --name subtra -p 8080:8080 \
+  -v /DATA/Media:/media \
+  -v /DATA/AppData/subtra:/data \
+  ghcr.io/beothorn/subtitletranslator:latest
+```
+
+Without the web page, scan a folder once and exit. Offline:
 
 ```bash
 docker run --rm \
@@ -190,14 +200,18 @@ Update to a newer version of the image:
 docker pull ghcr.io/beothorn/subtitletranslator:latest
 ```
 
-(then start the app again; in ZimaOS you can also reinstall the custom app).
+(then recreate the app; in ZimaOS you can also reinstall the custom app, your cache and
+subtitles are kept because they live in the folders you mounted).
 
 ### All options
 
 | Option | Meaning |
 |---|---|
+| `--serve` | Run the web page (the default of the Docker image) |
+| `--port N` | Port of the web page (default 8080) |
+| `--root DIR` | With `--serve`: only folders inside `DIR` can be analysed (default `/media`) |
 | `--scan DIR` | Translate every video under `DIR` that has no `.srt` next to it |
-| `--cache FILE` | Cache file for `--scan` (default `DIR/.subtra_cache.json`) |
+| `--cache FILE` | Cache file for `--scan` / `--serve` (default `DIR/.subtra_cache.json`) |
 | `--backend offline\|openai` | Engine. Default `offline` |
 | `--model NAME` | OpenAI model (default `gpt-5-nano`, or `OPENAI_MODEL`) |
 | `--api-key KEY` | OpenAI key (or `OPENAI_API_KEY`). Prefer the environment variable |
@@ -212,19 +226,22 @@ docker pull ghcr.io/beothorn/subtitletranslator:latest
   GitHub is private. The owner must open the package page on GitHub
   (*Packages -> subtitletranslator -> Package settings -> Change visibility ->
   Public*), or you must log in once with `docker login ghcr.io`.
-* **The app "exits immediately".** That is how it works: it scans, translates and
-  stops. Look at the logs to see what it did. Nothing to translate means
-  `translated: 0`.
+* **The page does not open.** Check that the app is running and that port 8080 is
+  free on the machine (change the left side of `"8080:8080"` to use another port).
+* **"Folder not found" / "The folder must be inside /media".** Type a path as the
+  container sees it, starting with `/media`, not the path on the ZimaOS disk.
+* **Nothing is translated (`translated: 0`).** All videos already have an `.srt` or
+  are in the cache. See "Translating new videos later".
 * **`no english subtitles found` in the logs.** The video has no subtitle track
   tagged as English (`eng`), or the subtitles are pictures (PGS/DVD). Such files
   are remembered and not retried.
 * **A video has an `.srt` but you want it redone.** Delete the `.srt` and the
   cache file (see above).
-* **Nothing happens / folder not found.** Check the left side of the `/media`
-  line: it must be a folder that exists on the ZimaOS machine.
+* **The folder is empty in the app.** Check the left side of the `/media` line in the
+  compose file: it must be a folder that exists on the ZimaOS machine.
 * **`offline translation server not reachable`.** Only happens if you override
   `--offline-url`; inside the image the server is started automatically.
-* **OpenAI errors.** `401` = wrong key; `429` = rate limit or no credit (lower
+* **OpenAI errors** (shown in the result box and log). `401` = wrong key; `429` = rate limit or no credit (lower
   `--jobs`); timeouts are retried automatically.
 * **Out of disk.** The image needs about 3 GB, and each video needs a little
   room for temporary subtitle files next to it.
@@ -251,6 +268,15 @@ To move a local build to ZimaOS without a registry:
 ---
 
 ## Command line usage (without Docker)
+
+The web page also runs from source (the offline engine needs the translation server of
+the Docker image, so without it type an OpenAI key in the page):
+
+```bash
+cargo run --release -- --serve --root /path/to/videos --port 8080
+```
+
+Tests: `cargo test` (needs the OpenSSL development headers; the Docker build does not).
 
 ### Install Rust and dependencies
 

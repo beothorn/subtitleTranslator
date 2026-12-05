@@ -1,7 +1,7 @@
 # Image with subtra, ffmpeg, mkvtoolnix and an offline en->pt translator.
 # Build:  docker build -t subtra .
-# Use:    docker run --rm -v /path/to/media:/media -v subtra-data:/data subtra \
-#             --scan /media --cache /data/cache.json
+# Use:    docker run -d -p 8080:8080 -v /path/to/media:/media -v subtra-data:/data subtra
+#         then open http://localhost:8080
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -24,5 +24,8 @@ p.install_from_path(pk.download())"
 COPY --from=build /src/target/release/subtra /usr/local/bin/subtra
 COPY docker/offline_server.py /opt/offline_server.py
 COPY docker/entrypoint.sh /entrypoint.sh
+EXPOSE 8080
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["--help"]
+# Default: the web interface on port 8080 (the ZimaOS version). Any other
+# arguments replace this, e.g. `--scan /media` for the command line mode.
+CMD ["--serve", "--cache", "/data/cache.json"]

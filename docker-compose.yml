@@ -1,22 +1,29 @@
-# ZimaOS / Docker Compose file: OFFLINE translation (no key, no internet needed
-# after the image is downloaded). Paste it in ZimaOS: App Store -> "+" ->
-# "Install a customized app" -> Docker Compose. See the README for details.
+# ZimaOS / Docker Compose file for the Subtitle Translator web interface.
+# Paste it in ZimaOS: App Store -> "+" -> "Install a customized app" -> Docker
+# Compose. Then open the app (port 8080) and use the page. See the README.
 #
-# The container scans /media on start, translates every video that has no .srt,
-# and then exits. Start it again whenever you add new videos.
+# On the page you type the folder to analyse and, optionally, an OpenAI key.
+# Without a key the translation is offline (no internet needed).
 name: subtra
 services:
   subtra:
     image: ghcr.io/beothorn/subtitletranslator:latest
     container_name: subtra
-    restart: "no"
-    command: ["--scan", "/media", "--cache", "/data/cache.json"]
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
     volumes:
       - /DATA/Media:/media          # <- change to the folder with your videos
       - /DATA/AppData/subtra:/data  # cache lives here
 x-casaos:
+  architectures:
+    - amd64
+  main: subtra
+  index: /
+  port_map: "8080"
+  scheme: http
   title:
     en_us: Subtitle Translator
   description:
-    en_us: Scans a media folder and translates English subtitles to Brazilian Portuguese, offline.
+    en_us: Web page that finds videos and translates their English subtitles to Brazilian Portuguese, offline or with OpenAI.
   category: Media

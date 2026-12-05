@@ -1,5 +1,7 @@
 //! Binary entry point for the subtitle extractor.
 
+mod server;
+
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -62,12 +64,25 @@ struct Cli {
     #[arg(long, conflicts_with = "input")]
     scan: Option<PathBuf>,
 
-    /// Cache file used by --scan. Defaults to .subtra_cache.json inside the scanned folder.
-    #[arg(long, requires = "scan")]
+    /// Cache file used by --scan and --serve. Defaults to .subtra_cache.json
+    /// inside the scanned folder (--root with --serve).
+    #[arg(long)]
     cache: Option<PathBuf>,
 
+    /// Run the web interface (ZimaOS version) instead of translating one file.
+    #[arg(long, conflicts_with_all = ["input", "scan"])]
+    serve: bool,
+
+    /// Port of the web interface (--serve).
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// With --serve: only folders inside this one can be analysed.
+    #[arg(long, default_value = "/media")]
+    root: PathBuf,
+
     /// Path to the video or SRT file we want to process.
-    #[arg(required_unless_present = "scan")]
+    #[arg(required_unless_present_any = ["scan", "serve"])]
     input: Option<PathBuf>,
 }
 
@@ -96,6 +111,23 @@ fn run_scan(cli: &Cli, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Start the web interface. Logs go to stdout and also to the page.
+fn run_server(cli: &Cli, filter: EnvFilter) -> Result<()> {
+    let log = server::SharedLog::default();
+    let writer_log = log.clone();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(move || writer_log.clone())
+        .init();
+    let cache = cli
+        .cache
+        .clone()
+        .unwrap_or_else(|| cli.root.join(".subtra_cache.json"));
+    let state = server::AppState::new(cli.root.clone(), cache, cli.batch_size, cli.jobs, log);
+    server::run(state, cli.port)
+}
+
 /// Application entry point which parses CLI args and performs actions.
 /// This function should initialize logging and delegate to the core library.
 fn main() -> Result<()> {
@@ -111,6 +143,9 @@ fn main() -> Result<()> {
             .add_directive("subtra_core=info".parse().unwrap())
             .add_directive("warn".parse().unwrap())
     };
+    if cli.serve {
+        return run_server(&cli, filter);
+    }
     tracing_subscriber::fmt().with_env_filter(filter).init();
     if let Some(root) = &cli.scan {
         return run_scan(&cli, root);

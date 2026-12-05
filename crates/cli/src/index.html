@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subtitle Translator</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.4rem; }
+  label { display: block; font-weight: 600; margin-top: 1rem; }
+  input { width: 100%; box-sizing: border-box; padding: .5rem; font-size: 1rem; }
+  button { margin-top: 1rem; padding: .6rem 1.4rem; font-size: 1rem; cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: .5; }
+  #mode { margin-top: .4rem; font-weight: 600; }
+  #mode.offline { color: #1a7f37; }
+  #mode.openai { color: #9a6700; }
+  #result { margin-top: 1rem; padding: .6rem; background: #eef6ff; border-radius: 4px; white-space: pre-wrap; display: none; }
+  #result.error { background: #ffebe9; }
+  #log { background: #111; color: #ddd; padding: .6rem; height: 24rem; overflow: auto; font-size: .8rem; white-space: pre-wrap; border-radius: 4px; }
+  small { color: #666; }
+</style>
+</head>
+<body>
+<h1>Subtitle Translator</h1>
+<p>Finds videos with English subtitles and writes a Brazilian Portuguese <code>.srt</code> file next to each one.</p>
+
+<label for="path">Folder to analyse</label>
+<input id="path" value="/media" autocomplete="off">
+
+<label for="key">OpenAI API key <small>(optional)</small></label>
+<input id="key" type="password" placeholder="sk-... leave empty to translate offline" autocomplete="off">
+<div id="mode" class="offline">Will use offline translation</div>
+
+<button id="start">Start translating</button>
+
+<div id="result"></div>
+
+<label for="log">Log</label>
+<div id="log"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let next = 0;
+let polling = false;
+
+// Shows which engine will be used, depending on whether a key was typed.
+function updateMode() {
+  const openai = $("key").value.trim() !== "";
+  $("mode").textContent = openai ? "Will use OpenAI (gpt-5-nano)" : "Will use offline translation";
+  $("mode").className = openai ? "openai" : "offline";
+}
+$("key").addEventListener("input", updateMode);
+
+// Shows the final result (or error) box.
+function showResult(text, isError) {
+  const box = $("result");
+  box.style.display = text ? "block" : "none";
+  box.textContent = text;
+  box.className = isError ? "error" : "";
+}
+
+// Asks the server for new log lines and the job state, once per second.
+// Only one request is in flight at a time, and an answer is dropped if the log
+// position changed meanwhile (a new job started), so lines are never duplicated.
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    const sent = next;
+    const res = await fetch("/status?since=" + sent, { cache: "no-store" });
+    const data = await res.json();
+    if (sent !== next) return;
+    const log = $("log");
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    if (data.lines.length) log.textContent += data.lines.join("\n") + "\n";
+    if (atBottom) log.scrollTop = log.scrollHeight;
+    next = data.next;
+    $("start").disabled = data.running;
+    $("start").textContent = data.running ? "Working..." : "Start translating";
+    if (!data.running && data.result) showResult(data.result, data.failed);
+  } catch (e) {
+    showResult("Cannot reach the server: " + e, true);
+  } finally {
+    polling = false;
+  }
+}
+
+$("start").addEventListener("click", async () => {
+  showResult("", false);
+  $("log").textContent = "";
+  next = 0;
+  const res = await fetch("/start", {
+    method: "POST",
+    body: JSON.stringify({ path: $("path").value, api_key: $("key").value }),
+  });
+  const data = await res.json();
+  if (!res.ok) showResult(data.error, true);
+  poll();
+});
+
+fetch("/status?since=0").then((r) => r.json()).then((d) => { if (d.root) $("path").value = d.root; });
+setInterval(poll, 1000);
+poll();
+updateMode();
+</script>
+</body>
+</html>
